@@ -88,6 +88,10 @@ const userAuthSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
+    fcmTokens: {
+      type: [String],
+      default: [],
+    },
     resetOtp: {
       type: String,
       select: false,

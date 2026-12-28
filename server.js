@@ -5,6 +5,7 @@ const http = require('http');
 dotenv.config();
 
 const connectDB = require('./config/db');
+const { initFirebase } = require('./config/firebase');
 const app = require('./app');
 const { initializeSocket } = require('./socket/socketManager');
 
@@ -26,6 +27,9 @@ process.on('unhandledRejection', (reason) => {
 
 // Connect to MongoDB
 connectDB();
+
+// Initialize Firebase Cloud Messaging (FCM)
+initFirebase();
 
 // Create HTTP server
 const server = http.createServer(app);

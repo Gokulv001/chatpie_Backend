@@ -4,6 +4,7 @@ const Session = require('../models/SessionSchema');
 const User = require('../Modules/users/auth/auth.schema');
 const { Conversation, Message } = require('../Modules/users/chat/chat.schema');
 const generateSequentialId = require('../utils/generateId');
+const sendPushNotification = require('../utils/sendPushNotification');
 
 let io = null;
 // Map<userId, Set<socketId>> to support multi-device presence cleanly
@@ -333,6 +334,18 @@ const initializeSocket = (server) => {
               ? formatSocketUser(sender)
               : { id: userId, username: 'user', avatar: '' },
           });
+
+          // Send Firebase Cloud Messaging (FCM) push notification for chat message
+          sendPushNotification({
+            recipientId: pid,
+            title: sender?.fullName || sender?.username || 'New Message',
+            body: conv.lastMessageText,
+            data: {
+              type: 'chat_message',
+              conversationId,
+              senderId: userId,
+            },
+          }).catch(() => {});
         });
 
         callback?.({ success: true, message: formatted });

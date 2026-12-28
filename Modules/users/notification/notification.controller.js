@@ -2,6 +2,7 @@ const Notification = require('./notification.schema');
 const User = require('../auth/auth.schema');
 const generateSequentialId = require('../../../utils/generateId');
 const { emitToUser } = require('../../../socket/socketManager');
+const sendPushNotification = require('../../../utils/sendPushNotification');
 
 const formatRelativeTime = (date) => {
   if (!date) return 'now';
@@ -76,6 +77,19 @@ const createNotification = async ({
           }
         : { id: actorId, username: 'user', avatar: '' },
     });
+
+    // Firebase Cloud Messaging (FCM) push notification (non-blocking)
+    sendPushNotification({
+      recipientId,
+      title: 'ChatPie',
+      body: `${actor?.username || 'Someone'} ${text}`,
+      data: {
+        type,
+        notificationId: created.notificationId,
+        postId: created.postId || '',
+        actorId: String(actorId),
+      },
+    }).catch(() => {});
 
     return created;
   } catch (err) {
@@ -245,9 +259,76 @@ const toggleFollowUser = async (req, res) => {
   }
 };
 
+/**
+ * POST /api/users/notifications/register-token (protected)
+ * Saves the device's Firebase FCM push token on the User document.
+ */
+const registerPushToken = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const token = String(req.body.token || '').trim();
+
+    if (!token) {
+      return res.status(400).json({
+        success: false,
+        message: 'FCM push token is required.',
+      });
+    }
+
+    await User.updateOne(
+      { userId: currentUserId },
+      { $addToSet: { fcmTokens: token } }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: 'Push notification token registered.',
+    });
+  } catch (error) {
+    console.error('RegisterPushToken error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while registering push token.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * POST /api/users/notifications/unregister-token (protected)
+ * Removes the device's FCM push token on logout.
+ */
+const unregisterPushToken = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const token = String(req.body.token || '').trim();
+
+    if (token) {
+      await User.updateOne(
+        { userId: currentUserId },
+        { $pull: { fcmTokens: token } }
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Push notification token removed.',
+    });
+  } catch (error) {
+    console.error('UnregisterPushToken error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while removing push token.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   createNotification,
   getNotifications,
   markAllRead,
   toggleFollowUser,
+  registerPushToken,
+  unregisterPushToken,
 };
