@@ -1,0 +1,172 @@
+const User = require('../auth/auth.schema');
+
+const USERNAME_REGEX = /^[a-z0-9._]{3,30}$/;
+
+const calculateProfileCompletion = (user) => {
+  const checks = [
+    { key: 'fullName', label: 'Full name', done: Boolean(user.fullName?.trim()) },
+    { key: 'username', label: 'Username', done: Boolean(user.username?.trim()) },
+    { key: 'avatar', label: 'Profile photo', done: Boolean(user.avatar?.trim()) },
+    { key: 'bio', label: 'Bio', done: Boolean(user.bio?.trim()) },
+    { key: 'website', label: 'Website', done: Boolean(user.website?.trim()) },
+  ];
+
+  const completed = checks.filter((c) => c.done);
+  const missing = checks.filter((c) => !c.done);
+  const percentage = Math.round((completed.length / checks.length) * 100);
+
+  return {
+    percentage,
+    completedCount: completed.length,
+    totalCount: checks.length,
+    missingFields: missing.map((m) => ({ key: m.key, label: m.label })),
+  };
+};
+
+const formatProfile = (user) => ({
+  userId: user.userId,
+  fullName: user.fullName || '',
+  name: user.fullName || '',
+  username: user.username || '',
+  email: user.email || '',
+  phone: user.phone || '',
+  avatar: user.avatar || '',
+  bio: user.bio || '',
+  website: user.website || '',
+  authProvider: user.authProvider || 'local',
+  verified: Boolean(user.verified),
+  followers: user.followersCount || 0,
+  following: user.followingCount || 0,
+  postsCount: 0,
+  createdAt: user.createdAt,
+  profileCompletion: calculateProfileCompletion(user),
+});
+
+/**
+ * GET /api/users/profile (protected)
+ */
+const getProfile = async (req, res) => {
+  try {
+    const user = await User.findOne({ userId: req.user.userId });
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      user: formatProfile(user),
+    });
+  } catch (error) {
+    console.error('GetProfile error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while fetching profile.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * PUT /api/users/profile (protected)
+ */
+const updateProfile = async (req, res) => {
+  try {
+    const user = await User.findOne({ userId: req.user.userId });
+    if (!user) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    const { fullName, name, username, bio, website, avatar } = req.body;
+    const nextName = fullName !== undefined ? fullName : name;
+
+    if (nextName !== undefined) {
+      if (!String(nextName).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: 'Full name cannot be empty.',
+        });
+      }
+      user.fullName = String(nextName).trim();
+    }
+
+    if (username !== undefined) {
+      const normalizedUsername = String(username)
+        .trim()
+        .toLowerCase()
+        .replace(/^@/, '');
+
+      if (!USERNAME_REGEX.test(normalizedUsername)) {
+        return res.status(400).json({
+          success: false,
+          message:
+            'Username must be 3-30 characters using letters, numbers, dots, or underscores.',
+        });
+      }
+
+      if (normalizedUsername !== user.username) {
+        const taken = await User.findOne({
+          username: normalizedUsername,
+          userId: { $ne: user.userId },
+        });
+        if (taken) {
+          return res.status(409).json({
+            success: false,
+            message: 'Username is already taken. Please choose another.',
+          });
+        }
+        user.username = normalizedUsername;
+      }
+    }
+
+    if (bio !== undefined) {
+      user.bio = String(bio).trim().slice(0, 200);
+    }
+
+    if (website !== undefined) {
+      user.website = String(website).trim();
+    }
+
+    if (avatar !== undefined) {
+      const trimmedAvatar = String(avatar).trim();
+      const isValidAvatar =
+        trimmedAvatar === '' ||
+        trimmedAvatar.startsWith('data:image/') ||
+        trimmedAvatar.startsWith('http://') ||
+        trimmedAvatar.startsWith('https://');
+
+      if (!isValidAvatar) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid profile image format. Expected a Base64 image or URL.',
+        });
+      }
+      user.avatar = trimmedAvatar;
+    }
+
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully.',
+      user: formatProfile(user),
+    });
+  } catch (error) {
+    console.error('UpdateProfile error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while updating profile.',
+      error: error.message,
+    });
+  }
+};
+
+module.exports = {
+  getProfile,
+  updateProfile,
+};

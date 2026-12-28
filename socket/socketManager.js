@@ -1,0 +1,411 @@
+const { Server } = require('socket.io');
+const jwt = require('jsonwebtoken');
+const Session = require('../models/SessionSchema');
+const User = require('../Modules/users/auth/auth.schema');
+const { Conversation, Message } = require('../Modules/users/chat/chat.schema');
+const generateSequentialId = require('../utils/generateId');
+
+let io = null;
+// Map<userId, Set<socketId>> to support multi-device presence cleanly
+const onlineUsers = new Map();
+// Map<userId, { excludeUserId, requestedAt }> for live ShareChat-style Shake matching
+const shakeQueue = new Map();
+
+const isUserOnline = (userId) => {
+  const sockets = onlineUsers.get(String(userId));
+  return Boolean(sockets && sockets.size > 0);
+};
+
+const getOnlineUserIds = () => Array.from(onlineUsers.keys());
+
+const getIO = () => io;
+
+const emitToUser = (userId, event, payload) => {
+  if (!io || !userId) return;
+  io.to(`user:${String(userId)}`).emit(event, payload);
+};
+
+const emitToConversation = (conversationId, event, payload) => {
+  if (!io || !conversationId) return;
+  io.to(`conv:${String(conversationId)}`).emit(event, payload);
+};
+
+const formatSocketUser = (u) => ({
+  id: u.userId,
+  userId: u.userId,
+  name: u.fullName,
+  username: u.username,
+  avatar: u.avatar || '',
+  bio: u.bio || '',
+  verified: Boolean(u.verified),
+  online: isUserOnline(u.userId),
+});
+
+const formatSocketMessage = (msg) => ({
+  id: msg.messageId,
+  messageId: msg.messageId,
+  conversationId: msg.conversationId,
+  senderId: msg.senderId,
+  type: msg.type || 'text',
+  text: msg.isDeleted ? 'This message was unsent' : msg.text || '',
+  mediaUrl: msg.isDeleted ? '' : msg.mediaUrl || '',
+  replyTo:
+    msg.replyTo && msg.replyTo.messageId
+      ? {
+          messageId: msg.replyTo.messageId,
+          senderId: msg.replyTo.senderId,
+          text: msg.replyTo.text,
+        }
+      : null,
+  reactions: msg.reactions || [],
+  seenBy: msg.seenBy || [],
+  isEdited: Boolean(msg.isEdited),
+  isDeleted: Boolean(msg.isDeleted),
+  createdAt: msg.createdAt,
+  time: new Date(msg.createdAt).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+  }),
+});
+
+const ensureOneToOneConversation = async (userA, userB) => {
+  let conv = await Conversation.findOne({
+    isGroup: false,
+    participants: { $all: [userA, userB], $size: 2 },
+  });
+
+  if (!conv) {
+    const conversationId = await generateSequentialId('conversation', 'CNV');
+    conv = await Conversation.create({
+      conversationId,
+      participants: [userA, userB],
+      isGroup: false,
+      inboxType: 'primary',
+      isRequest: false,
+      requestedFor: [],
+      unreadCounts: { [userA]: 0, [userB]: 0 },
+      lastMessageText: '',
+      lastMessageAt: new Date(),
+    });
+  }
+
+  return conv;
+};
+
+const initializeSocket = (server) => {
+  io = new Server(server, {
+    cors: {
+      origin: '*',
+      methods: ['GET', 'POST', 'PUT', 'DELETE'],
+    },
+    transports: ['websocket', 'polling'],
+    maxHttpBufferSize: 10e6, // 10MB for Base64 images over socket
+  });
+
+  // Authenticate every socket connection with JWT + active Session
+  io.use(async (socket, next) => {
+    try {
+      const authHeader = socket.handshake.headers?.authorization || '';
+      const rawToken =
+        socket.handshake.auth?.token ||
+        (authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : '');
+
+      if (!rawToken) {
+        return next(new Error('Unauthorized: No token provided'));
+      }
+
+      const decoded = jwt.verify(rawToken, process.env.JWT_SECRET);
+      if (!decoded?.userId) {
+        return next(new Error('Unauthorized: Invalid token payload'));
+      }
+
+      const session = await Session.findOne({
+        userId: String(decoded.userId),
+        token: rawToken,
+      });
+
+      if (!session) {
+        return next(new Error('Unauthorized: No active session'));
+      }
+
+      socket.userId = String(decoded.userId);
+      next();
+    } catch (err) {
+      next(new Error('Unauthorized: ' + (err.message || 'Invalid token')));
+    }
+  });
+
+  io.on('connection', (socket) => {
+    const userId = socket.userId;
+    socket.join(`user:${userId}`);
+
+    if (!onlineUsers.has(userId)) {
+      onlineUsers.set(userId, new Set());
+    }
+    onlineUsers.get(userId).add(socket.id);
+
+    if (onlineUsers.get(userId).size === 1) {
+      io.emit('user_online', { userId, online: true });
+    }
+
+    socket.emit('online_users', { userIds: getOnlineUserIds() });
+
+    socket.on('join_conversation', ({ conversationId } = {}) => {
+      if (conversationId) {
+        socket.join(`conv:${String(conversationId)}`);
+      }
+    });
+
+    socket.on('leave_conversation', ({ conversationId } = {}) => {
+      if (conversationId) {
+        socket.leave(`conv:${String(conversationId)}`);
+      }
+    });
+
+    // Real-time Socket.IO ShareChat-style Shake & Match
+    socket.on('shake_find', async ({ excludeUserId = '' } = {}) => {
+      try {
+        // 1. First try pairing with another user actively shaking right now!
+        let livePartnerId = null;
+        for (const [candidateId] of shakeQueue.entries()) {
+          if (candidateId !== userId && candidateId !== excludeUserId) {
+            livePartnerId = candidateId;
+            break;
+          }
+        }
+
+        if (livePartnerId) {
+          shakeQueue.delete(livePartnerId);
+          shakeQueue.delete(userId);
+
+          const [meDoc, partnerDoc, conv] = await Promise.all([
+            User.findOne({ userId }).select('userId fullName username avatar bio verified'),
+            User.findOne({ userId: livePartnerId }).select(
+              'userId fullName username avatar bio verified'
+            ),
+            ensureOneToOneConversation(userId, livePartnerId),
+          ]);
+
+          if (meDoc && partnerDoc) {
+            emitToUser(userId, 'shake_matched', {
+              conversationId: conv.conversationId,
+              user: formatSocketUser(partnerDoc),
+              liveMatch: true,
+              message: `Live match with @${partnerDoc.username}!`,
+            });
+            emitToUser(livePartnerId, 'shake_matched', {
+              conversationId: conv.conversationId,
+              user: formatSocketUser(meDoc),
+              liveMatch: true,
+              message: `Live match with @${meDoc.username}!`,
+            });
+            return;
+          }
+        }
+
+        // 2. Put user briefly in queue & pick a random real user (prefers online users)
+        shakeQueue.set(userId, { excludeUserId, requestedAt: Date.now() });
+
+        const excludedIds = [userId];
+        if (excludeUserId) excludedIds.push(excludeUserId);
+
+        let candidates = await User.find({
+          userId: { $nin: excludedIds },
+        }).select('userId fullName username avatar bio verified');
+
+        if (candidates.length === 0 && excludeUserId) {
+          candidates = await User.find({
+            userId: { $ne: userId },
+          }).select('userId fullName username avatar bio verified');
+        }
+
+        if (candidates.length === 0) {
+          shakeQueue.delete(userId);
+          socket.emit('shake_no_match', {
+            message: 'No other users available right now. Invite a friend to join!',
+          });
+          return;
+        }
+
+        const enriched = candidates.map(formatSocketUser);
+        const onlinePool = enriched.filter((u) => u.online);
+        const pool = onlinePool.length > 0 ? onlinePool : enriched;
+        const picked = pool[Math.floor(Math.random() * pool.length)];
+
+        const conv = await ensureOneToOneConversation(userId, picked.userId);
+        shakeQueue.delete(userId);
+
+        socket.emit('shake_matched', {
+          conversationId: conv.conversationId,
+          user: picked,
+          liveMatch: picked.online,
+          message: picked.online
+            ? `Matched with @${picked.username} (Online now!)`
+            : `Matched with @${picked.username}`,
+        });
+      } catch (err) {
+        console.error('[Socket.IO] shake_find error:', err.message);
+        shakeQueue.delete(userId);
+        socket.emit('shake_error', {
+          message: 'Connection lost. Please try again.',
+        });
+      }
+    });
+
+    socket.on('shake_cancel', () => {
+      shakeQueue.delete(userId);
+    });
+
+    // Real-time Socket.IO Message Send (persists to MongoDB + broadcasts)
+    socket.on('send_message', async (payload = {}, callback) => {
+      try {
+        const { conversationId, text = '', type = 'text', mediaUrl = '', replyTo = null } = payload;
+        const cleanText = String(text || '').trim();
+        const cleanMedia = String(mediaUrl || '').trim();
+
+        if (!conversationId || (!cleanText && !cleanMedia)) {
+          return callback?.({ success: false, message: 'Message cannot be empty.' });
+        }
+
+        const conv = await Conversation.findOne({
+          conversationId,
+          participants: userId,
+        });
+
+        if (!conv) {
+          return callback?.({ success: false, message: 'Conversation not found.' });
+        }
+
+        const messageId = await generateSequentialId('message', 'MSG');
+        const msg = await Message.create({
+          messageId,
+          conversationId,
+          senderId: userId,
+          type: cleanMedia ? 'image' : type,
+          text: cleanText,
+          mediaUrl: cleanMedia,
+          replyTo: replyTo?.messageId
+            ? {
+                messageId: String(replyTo.messageId),
+                senderId: String(replyTo.senderId || ''),
+                text: String(replyTo.text || '').slice(0, 120),
+              }
+            : undefined,
+          deliveredTo: [userId],
+          seenBy: [userId],
+        });
+
+        conv.lastMessageText = cleanMedia ? '📷 Photo' : cleanText.slice(0, 120);
+        conv.lastMessageSenderId = userId;
+        conv.lastMessageAt = new Date();
+
+        const otherParticipants = (conv.participants || []).filter((id) => id !== userId);
+        otherParticipants.forEach((pid) => {
+          const currentUnread = conv.unreadCounts.get(pid) || 0;
+          conv.unreadCounts.set(pid, currentUnread + 1);
+        });
+        await conv.save();
+
+        const formatted = formatSocketMessage(msg);
+        emitToConversation(conversationId, 'receive_message', formatted);
+
+        // Push inbox update + notification to recipients
+        const sender = await User.findOne({ userId }).select(
+          'userId fullName username avatar verified'
+        );
+        const notifText = `sent you a message: "${conv.lastMessageText.slice(0, 50)}"`;
+
+        otherParticipants.forEach((pid) => {
+          emitToUser(pid, 'conversation_updated', {
+            conversationId,
+            lastMessage: conv.lastMessageText,
+            lastMessageAt: conv.lastMessageAt,
+            senderId: userId,
+          });
+          emitToUser(pid, 'new_notification', {
+            id: `NTF_MSG_${Date.now()}`,
+            group: 'Today',
+            type: 'mention',
+            text: notifText,
+            time: 'now',
+            isRead: false,
+            user: sender
+              ? formatSocketUser(sender)
+              : { id: userId, username: 'user', avatar: '' },
+          });
+        });
+
+        callback?.({ success: true, message: formatted });
+      } catch (err) {
+        console.error('[Socket.IO] send_message error:', err.message);
+        callback?.({ success: false, message: 'Failed to send message.' });
+      }
+    });
+
+    socket.on('typing_start', ({ conversationId } = {}) => {
+      if (conversationId) {
+        socket.to(`conv:${String(conversationId)}`).emit('typing_start', {
+          conversationId,
+          userId,
+        });
+      }
+    });
+
+    socket.on('typing_stop', ({ conversationId } = {}) => {
+      if (conversationId) {
+        socket.to(`conv:${String(conversationId)}`).emit('typing_stop', {
+          conversationId,
+          userId,
+        });
+      }
+    });
+
+    socket.on('message_delivered', ({ conversationId, messageId } = {}) => {
+      if (conversationId && messageId) {
+        socket.to(`conv:${String(conversationId)}`).emit('message_delivered', {
+          conversationId,
+          messageId,
+          userId,
+        });
+      }
+    });
+
+    socket.on('message_seen', ({ conversationId } = {}) => {
+      if (conversationId) {
+        socket.to(`conv:${String(conversationId)}`).emit('message_seen', {
+          conversationId,
+          userId,
+          seenAt: new Date().toISOString(),
+        });
+      }
+    });
+
+    socket.on('disconnect', () => {
+      shakeQueue.delete(userId);
+      const userSockets = onlineUsers.get(userId);
+      if (userSockets) {
+        userSockets.delete(socket.id);
+        if (userSockets.size === 0) {
+          onlineUsers.delete(userId);
+          io.emit('user_offline', {
+            userId,
+            online: false,
+            lastSeenAt: new Date().toISOString(),
+          });
+        }
+      }
+    });
+  });
+
+  console.log('[Socket.IO] Initialized (Presence, Shake & Match, Real-Time Messages, Notifications).');
+  return io;
+};
+
+module.exports = {
+  initializeSocket,
+  getIO,
+  isUserOnline,
+  getOnlineUserIds,
+  emitToUser,
+  emitToConversation,
+};
