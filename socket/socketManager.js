@@ -480,6 +480,37 @@ const initializeSocket = (server) => {
       }
     });
 
+    // WebRTC SDP / ICE relay for two-way audio & video streams
+    socket.on('webrtc_offer', ({ targetUserId, callId, sdp } = {}) => {
+      if (targetUserId && sdp) {
+        emitToUser(String(targetUserId), 'webrtc_offer', {
+          callId,
+          sdp,
+          fromUserId: userId,
+        });
+      }
+    });
+
+    socket.on('webrtc_answer', ({ targetUserId, callId, sdp } = {}) => {
+      if (targetUserId && sdp) {
+        emitToUser(String(targetUserId), 'webrtc_answer', {
+          callId,
+          sdp,
+          fromUserId: userId,
+        });
+      }
+    });
+
+    socket.on('webrtc_ice_candidate', ({ targetUserId, callId, candidate } = {}) => {
+      if (targetUserId && candidate) {
+        emitToUser(String(targetUserId), 'webrtc_ice_candidate', {
+          callId,
+          candidate,
+          fromUserId: userId,
+        });
+      }
+    });
+
     socket.on('disconnect', () => {
       shakeQueue.delete(userId);
       const userSockets = onlineUsers.get(userId);
