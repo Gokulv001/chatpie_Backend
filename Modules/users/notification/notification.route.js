@@ -7,8 +7,10 @@ const {
   toggleFollowUser,
   registerPushToken,
   unregisterPushToken,
+  getPushStatus,
 } = require('./notification.controller');
 
+router.get('/push-status', getPushStatus);
 router.get('/', validateSession, getNotifications);
 router.post('/read-all', validateSession, markAllRead);
 router.post('/follow/:targetUserId', validateSession, toggleFollowUser);

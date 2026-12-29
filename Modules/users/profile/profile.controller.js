@@ -1,6 +1,13 @@
 const User = require('../auth/auth.schema');
+const Post = require('../post/post.schema');
 
 const USERNAME_REGEX = /^[a-z0-9._]{3,30}$/;
+
+const isUserPrivate = (user) => {
+  if (!user || !Array.isArray(user.settings)) return false;
+  const setting = user.settings.find((s) => s && s.key === 'privateAccount');
+  return Boolean(setting && setting.value === true);
+};
 
 const calculateProfileCompletion = (user) => {
   const checks = [
@@ -166,7 +173,86 @@ const updateProfile = async (req, res) => {
   }
 };
 
+/**
+ * GET /api/users/profile/:targetUserId (protected)
+ * Returns another user's profile + public/follower-visible posts grid.
+ */
+const getUserProfileById = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const targetUserId = String(req.params.targetUserId);
+
+    const [target, me] = await Promise.all([
+      User.findOne({ userId: targetUserId }),
+      User.findOne({ userId: currentUserId }).select('following'),
+    ]);
+
+    if (!target) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    const isOwnProfile = currentUserId === targetUserId;
+    const isFollowing = Array.isArray(me?.following)
+      ? me.following.includes(targetUserId)
+      : false;
+    const isPrivate = isUserPrivate(target);
+    const isLocked = isPrivate && !isOwnProfile && !isFollowing;
+
+    let posts = [];
+    if (!isLocked) {
+      const docs = await Post.find({ userId: targetUserId })
+        .sort({ createdAt: -1 })
+        .limit(60);
+      posts = docs.map((p) => ({
+        id: p.postId,
+        postId: p.postId,
+        image: p.image,
+        caption: p.caption || '',
+        location: p.location || '',
+        likes: Array.isArray(p.likes) ? p.likes.length : 0,
+        viewsCount: p.viewsCount || (Array.isArray(p.viewedBy) ? p.viewedBy.length : 0),
+        createdAt: p.createdAt,
+      }));
+    }
+
+    const totalPostsCount = await Post.countDocuments({ userId: targetUserId });
+
+    return res.status(200).json({
+      success: true,
+      user: {
+        userId: target.userId,
+        fullName: target.fullName || '',
+        name: target.fullName || '',
+        username: target.username || '',
+        avatar: target.avatar || '',
+        bio: target.bio || '',
+        website: target.website || '',
+        verified: Boolean(target.verified),
+        followers: target.followersCount || (Array.isArray(target.followers) ? target.followers.length : 0),
+        following: target.followingCount || (Array.isArray(target.following) ? target.following.length : 0),
+        postsCount: totalPostsCount,
+        isOwnProfile,
+        isFollowing,
+        isPrivate,
+        isLocked,
+      },
+      posts,
+    });
+  } catch (error) {
+    console.error('GetUserProfileById error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while fetching user profile.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   getProfile,
+  getUserProfileById,
   updateProfile,
 };

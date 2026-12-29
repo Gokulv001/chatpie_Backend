@@ -443,19 +443,29 @@ const markConversationSeen = async (req, res) => {
     conv.unreadCounts.set(currentUserId, 0);
     await conv.save();
 
-    await Message.updateMany(
-      { conversationId, seenBy: { $ne: currentUserId } },
-      { $addToSet: { seenBy: currentUserId } }
-    );
+    // Respect the user's readReceipts privacy setting in User.settings
+    const viewer = await User.findOne({ userId: currentUserId }).select('settings');
+    const receiptSetting = Array.isArray(viewer?.settings)
+      ? viewer.settings.find((s) => s && s.key === 'readReceipts')
+      : null;
+    const allowReadReceipts = receiptSetting ? receiptSetting.value !== false : true;
 
-    emitToConversation(conversationId, 'message_seen', {
-      conversationId,
-      userId: currentUserId,
-      seenAt: new Date().toISOString(),
-    });
+    if (allowReadReceipts) {
+      await Message.updateMany(
+        { conversationId, seenBy: { $ne: currentUserId } },
+        { $addToSet: { seenBy: currentUserId } }
+      );
+
+      emitToConversation(conversationId, 'message_seen', {
+        conversationId,
+        userId: currentUserId,
+        seenAt: new Date().toISOString(),
+      });
+    }
 
     return res.status(200).json({
       success: true,
+      readReceiptsShared: allowReadReceipts,
       message: 'Marked as seen.',
     });
   } catch (error) {

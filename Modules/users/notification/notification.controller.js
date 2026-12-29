@@ -324,6 +324,21 @@ const unregisterPushToken = async (req, res) => {
   }
 };
 
+/**
+ * GET /api/users/notifications/push-status
+ * Quick health check to verify whether Firebase Admin SDK is initialized on the server.
+ */
+const getPushStatus = async (req, res) => {
+  const { getFirebaseMessaging } = require('../../../config/firebase');
+  const messaging = getFirebaseMessaging();
+  return res.status(200).json({
+    success: true,
+    firebaseInitialized: Boolean(messaging),
+    hasJsonEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_JSON),
+    hasPathEnv: Boolean(process.env.FIREBASE_SERVICE_ACCOUNT_PATH),
+  });
+};
+
 module.exports = {
   createNotification,
   getNotifications,
@@ -331,4 +346,5 @@ module.exports = {
   toggleFollowUser,
   registerPushToken,
   unregisterPushToken,
+  getPushStatus,
 };
