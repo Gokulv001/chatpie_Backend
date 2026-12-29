@@ -393,6 +393,93 @@ const initializeSocket = (server) => {
       }
     });
 
+    // Real-time Voice & Video Call Signaling (Instagram-style)
+    socket.on('call_user', async ({ targetUserId, conversationId, callType = 'audio' } = {}, callback) => {
+      try {
+        const targetId = String(targetUserId || '');
+        if (!targetId || targetId === userId) {
+          callback?.({ success: false, message: 'Invalid call recipient.' });
+          return;
+        }
+
+        const caller = await User.findOne({ userId }).select(
+          'userId fullName username avatar verified'
+        );
+
+        const callPayload = {
+          callId: `CALL_${Date.now()}`,
+          conversationId: String(conversationId || ''),
+          callType: callType === 'video' ? 'video' : 'audio',
+          fromUser: {
+            userId,
+            name: caller?.fullName || caller?.username || 'Someone',
+            username: caller?.username || 'user',
+            avatar: caller?.avatar || '',
+            verified: Boolean(caller?.verified),
+          },
+          createdAt: new Date().toISOString(),
+        };
+
+        const targetIsOnline = isUserOnline(targetId);
+        emitToUser(targetId, 'incoming_call', callPayload);
+
+        // Also send FCM push notification for outside incoming call alerts
+        sendPushNotification({
+          recipientId: targetId,
+          title:
+            callType === 'video'
+              ? `Incoming video call`
+              : `Incoming voice call`,
+          body: `${callPayload.fromUser.name} is calling you on ChatPie`,
+          data: {
+            type: 'incoming_call',
+            callType: callPayload.callType,
+            conversationId: callPayload.conversationId,
+            callerId: userId,
+          },
+        }).catch(() => {});
+
+        callback?.({
+          success: true,
+          callId: callPayload.callId,
+          online: targetIsOnline,
+        });
+      } catch (err) {
+        console.error('[Socket.IO] call_user error:', err.message);
+        callback?.({ success: false, message: 'Could not start call.' });
+      }
+    });
+
+    socket.on('accept_call', ({ targetUserId, callId, conversationId } = {}) => {
+      if (targetUserId) {
+        emitToUser(String(targetUserId), 'call_accepted', {
+          callId,
+          conversationId,
+          byUserId: userId,
+        });
+      }
+    });
+
+    socket.on('reject_call', ({ targetUserId, callId, conversationId } = {}) => {
+      if (targetUserId) {
+        emitToUser(String(targetUserId), 'call_rejected', {
+          callId,
+          conversationId,
+          byUserId: userId,
+        });
+      }
+    });
+
+    socket.on('end_call', ({ targetUserId, callId, conversationId } = {}) => {
+      if (targetUserId) {
+        emitToUser(String(targetUserId), 'call_ended', {
+          callId,
+          conversationId,
+          byUserId: userId,
+        });
+      }
+    });
+
     socket.on('disconnect', () => {
       shakeQueue.delete(userId);
       const userSockets = onlineUsers.get(userId);

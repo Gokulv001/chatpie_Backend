@@ -163,7 +163,9 @@ const getConversations = async (req, res) => {
       .filter((c) => !c.isArchived && !c.isRequest)
       .reduce((sum, c) => sum + (c.unread || 0), 0);
 
-    if (tab === 'requests') {
+    if (tab === 'all') {
+      formatted = formatted.filter((c) => !c.isArchived);
+    } else if (tab === 'requests') {
       formatted = formatted.filter((c) => c.isRequest);
     } else if (tab === 'archived') {
       formatted = formatted.filter((c) => c.isArchived && !c.isRequest);
