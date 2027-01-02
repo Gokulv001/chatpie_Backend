@@ -15,6 +15,25 @@ const hiddenActivityUsers = new Set();
 const shakeQueue = new Map();
 // Map<roomId, { users: [userA, userB], createdAt }> for zero-history ephemeral Shake chats
 const activeShakeRooms = new Map();
+// Map<callId, { users: [callerId, calleeId], conversationId, callType, startedAt }>
+const activeCalls = new Map();
+
+const endUserActiveCalls = (userId, reason = 'network_lost') => {
+  for (const [callId, call] of activeCalls.entries()) {
+    if (call.users.includes(userId)) {
+      const partnerId = call.users.find((id) => id !== userId);
+      activeCalls.delete(callId);
+      if (partnerId) {
+        emitToUser(partnerId, 'call_ended', {
+          callId,
+          conversationId: call.conversationId,
+          byUserId: userId,
+          reason,
+        });
+      }
+    }
+  }
+};
 
 const isActivityVisibleFromDoc = (userDoc) => {
   if (!userDoc || !Array.isArray(userDoc.settings)) return true;
@@ -580,6 +599,12 @@ const initializeSocket = (server) => {
         };
 
         const targetIsOnline = isUserOnline(targetId);
+        activeCalls.set(callPayload.callId, {
+          users: [userId, targetId],
+          conversationId: callPayload.conversationId,
+          callType: callPayload.callType,
+          startedAt: Date.now(),
+        });
         emitToUser(targetId, 'incoming_call', callPayload);
 
         // Also send FCM push notification for outside incoming call alerts
@@ -620,6 +645,7 @@ const initializeSocket = (server) => {
     });
 
     socket.on('reject_call', ({ targetUserId, callId, conversationId } = {}) => {
+      if (callId) activeCalls.delete(String(callId));
       if (targetUserId) {
         emitToUser(String(targetUserId), 'call_rejected', {
           callId,
@@ -630,11 +656,13 @@ const initializeSocket = (server) => {
     });
 
     socket.on('end_call', ({ targetUserId, callId, conversationId } = {}) => {
+      if (callId) activeCalls.delete(String(callId));
       if (targetUserId) {
         emitToUser(String(targetUserId), 'call_ended', {
           callId,
           conversationId,
           byUserId: userId,
+          reason: 'hangup',
         });
       }
     });
@@ -678,6 +706,7 @@ const initializeSocket = (server) => {
         if (userSockets.size === 0) {
           onlineUsers.delete(userId);
           endUserShakeRooms(userId, 'Partner went offline. No history saved.');
+          endUserActiveCalls(userId, 'network_lost');
           io.emit('user_offline', {
             userId,
             online: false,
