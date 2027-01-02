@@ -58,6 +58,21 @@ const postSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    hideLikes: {
+      type: Boolean,
+      default: false,
+    },
+    hideShares: {
+      type: Boolean,
+      default: false,
+    },
+    audio: {
+      title: { type: String, default: '', trim: true, maxlength: 120 },
+      artist: { type: String, default: '', trim: true, maxlength: 120 },
+      duration: { type: String, default: '' },
+      previewUrl: { type: String, default: '' },
+      artwork: { type: String, default: '' },
+    },
     likes: {
       type: [String],
       default: [],
@@ -85,6 +100,14 @@ const postSchema = new mongoose.Schema(
     viewsCount: {
       type: Number,
       default: 0,
+    },
+    sharedBy: {
+      type: [String],
+      default: [],
+    },
+    downloadedBy: {
+      type: [String],
+      default: [],
     },
   },
   {

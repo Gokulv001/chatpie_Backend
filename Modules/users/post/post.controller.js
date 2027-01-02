@@ -41,6 +41,18 @@ const formatPost = (post, authorMap, currentUserId) => {
     image: post.image,
     caption: post.caption || '',
     allowComments: post.allowComments !== false,
+    hideLikes: Boolean(post.hideLikes),
+    hideShares: Boolean(post.hideShares),
+    audio:
+      post.audio && post.audio.title
+        ? {
+            title: post.audio.title,
+            artist: post.audio.artist || '',
+            duration: post.audio.duration || '',
+            previewUrl: post.audio.previewUrl || '',
+            artwork: post.audio.artwork || '',
+          }
+        : null,
     likes: Array.isArray(post.likes) ? post.likes.length : 0,
     viewsCount: post.viewsCount || (Array.isArray(post.viewedBy) ? post.viewedBy.length : 0),
     isLiked: Array.isArray(post.likes) && post.likes.includes(currentUserId),
@@ -139,7 +151,16 @@ const getPosts = async (req, res) => {
 const createPost = async (req, res) => {
   try {
     const currentUserId = String(req.user.userId);
-    const { image, caption, location, category, allowComments } = req.body;
+    const {
+      image,
+      caption,
+      location,
+      category,
+      allowComments,
+      hideLikes,
+      hideShares,
+      audio,
+    } = req.body;
 
     if (!image?.trim()) {
       return res.status(400).json({
@@ -157,6 +178,18 @@ const createPost = async (req, res) => {
       location: String(location || '').trim(),
       category: String(category || 'Lifestyle').trim(),
       allowComments: allowComments !== false,
+      hideLikes: Boolean(hideLikes),
+      hideShares: Boolean(hideShares),
+      audio:
+        audio && audio.title
+          ? {
+              title: String(audio.title).trim().slice(0, 120),
+              artist: String(audio.artist || '').trim().slice(0, 120),
+              duration: String(audio.duration || '').trim().slice(0, 20),
+              previewUrl: String(audio.previewUrl || '').trim(),
+              artwork: String(audio.artwork || '').trim(),
+            }
+          : undefined,
     });
 
     const author = await User.findOne({ userId: currentUserId }).select(
@@ -422,13 +455,231 @@ const recordPostView = async (req, res) => {
   }
 };
 
+/**
+ * PUT /api/users/posts/:postId (protected - owner only)
+ * Updates caption, location, allowComments, hideLikes, hideShares.
+ */
+const updatePost = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const post = await Post.findOne({ postId: req.params.postId });
+    if (!post) {
+      return res.status(404).json({ success: false, message: 'Post not found.' });
+    }
+    if (String(post.userId) !== currentUserId) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only edit your own posts.',
+      });
+    }
+
+    const { caption, location, allowComments, hideLikes, hideShares } = req.body;
+    if (caption !== undefined) post.caption = String(caption).trim().slice(0, 1000);
+    if (location !== undefined) post.location = String(location).trim().slice(0, 120);
+    if (allowComments !== undefined) post.allowComments = Boolean(allowComments);
+    if (hideLikes !== undefined) post.hideLikes = Boolean(hideLikes);
+    if (hideShares !== undefined) post.hideShares = Boolean(hideShares);
+
+    await post.save();
+    const author = await User.findOne({ userId: currentUserId }).select(
+      'userId fullName username avatar verified'
+    );
+    const authorMap = new Map(author ? [[author.userId, author]] : []);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Post updated successfully.',
+      post: formatPost(post, authorMap, currentUserId),
+    });
+  } catch (error) {
+    console.error('UpdatePost error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while updating post.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * DELETE /api/users/posts/:postId (protected - owner only)
+ */
+const deletePost = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const post = await Post.findOne({ postId: req.params.postId });
+    if (!post) {
+      return res.status(404).json({ success: false, message: 'Post not found.' });
+    }
+    if (String(post.userId) !== currentUserId) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only delete your own posts.',
+      });
+    }
+
+    await Post.deleteOne({ postId: req.params.postId });
+    return res.status(200).json({
+      success: true,
+      message: 'Post deleted.',
+    });
+  } catch (error) {
+    console.error('DeletePost error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while deleting post.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * POST /api/users/posts/:postId/share (protected)
+ */
+const recordPostShare = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const post = await Post.findOne({ postId: req.params.postId });
+    if (!post) {
+      return res.status(404).json({ success: false, message: 'Post not found.' });
+    }
+    post.sharedBy = Array.isArray(post.sharedBy) ? post.sharedBy : [];
+    if (!post.sharedBy.includes(currentUserId)) {
+      post.sharedBy.push(currentUserId);
+      await post.save();
+    }
+    return res.status(200).json({
+      success: true,
+      sharesCount: post.sharedBy.length,
+    });
+  } catch (error) {
+    console.error('RecordPostShare error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while recording share.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * POST /api/users/posts/:postId/download (protected)
+ */
+const recordPostDownload = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const post = await Post.findOne({ postId: req.params.postId });
+    if (!post) {
+      return res.status(404).json({ success: false, message: 'Post not found.' });
+    }
+    post.downloadedBy = Array.isArray(post.downloadedBy) ? post.downloadedBy : [];
+    if (!post.downloadedBy.includes(currentUserId)) {
+      post.downloadedBy.push(currentUserId);
+      await post.save();
+    }
+    return res.status(200).json({
+      success: true,
+      downloadsCount: post.downloadedBy.length,
+    });
+  } catch (error) {
+    console.error('RecordPostDownload error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while recording download.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * GET /api/users/posts/:postId/insights (protected - owner only)
+ * Returns populated user lists for who liked, commented, shared, and downloaded.
+ */
+const getPostInsights = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const post = await Post.findOne({ postId: req.params.postId });
+    if (!post) {
+      return res.status(404).json({ success: false, message: 'Post not found.' });
+    }
+    if (String(post.userId) !== currentUserId) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the post owner can view insights.',
+      });
+    }
+
+    const likeIds = Array.isArray(post.likes) ? post.likes : [];
+    const shareIds = Array.isArray(post.sharedBy) ? post.sharedBy : [];
+    const downloadIds = Array.isArray(post.downloadedBy) ? post.downloadedBy : [];
+    const commentIds = (post.comments || []).map((c) => c.userId);
+
+    const allIds = [...new Set([...likeIds, ...shareIds, ...downloadIds, ...commentIds])];
+    const users = await User.find({ userId: { $in: allIds } }).select(
+      'userId fullName username avatar verified'
+    );
+    const userMap = new Map(
+      users.map((u) => [
+        u.userId,
+        {
+          userId: u.userId,
+          name: u.fullName || u.username,
+          username: u.username || 'user',
+          avatar: u.avatar || '',
+          verified: Boolean(u.verified),
+        },
+      ])
+    );
+
+    const pickUsers = (ids) =>
+      ids.map((id) => userMap.get(String(id))).filter(Boolean);
+
+    return res.status(200).json({
+      success: true,
+      insights: {
+        likedBy: pickUsers(likeIds),
+        sharedBy: pickUsers(shareIds),
+        downloadedBy: pickUsers(downloadIds),
+        commentedBy: (post.comments || []).map((c) => {
+          const u = userMap.get(String(c.userId)) || {
+            userId: c.userId,
+            name: c.username,
+            username: c.username,
+            avatar: '',
+            verified: false,
+          };
+          return {
+            ...u,
+            commentId: c.commentId,
+            text: c.text,
+            time: formatRelativeTime(c.createdAt),
+          };
+        }),
+        viewsCount: post.viewsCount || (Array.isArray(post.viewedBy) ? post.viewedBy.length : 0),
+      },
+    });
+  } catch (error) {
+    console.error('GetPostInsights error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while loading post insights.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   getPosts,
   createPost,
+  updatePost,
+  deletePost,
   toggleLike,
   toggleSave,
   addComment,
   markNotInterested,
   reportPost,
   recordPostView,
+  recordPostShare,
+  recordPostDownload,
+  getPostInsights,
 };
