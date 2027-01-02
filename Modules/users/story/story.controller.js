@@ -1,6 +1,7 @@
 const Story = require('./story.schema');
 const User = require('../auth/auth.schema');
 const generateSequentialId = require('../../../utils/generateId');
+const { createNotification } = require('../notification/notification.controller');
 
 const formatRelativeTime = (date) => {
   if (!date) return 'Just now';
@@ -21,6 +22,12 @@ const formatStory = (story, authorMap, currentUserId) => {
     avatar: '',
   };
 
+  const otherViewers = Array.isArray(story.viewedBy)
+    ? story.viewedBy.filter((id) => String(id) !== String(story.userId))
+    : [];
+  const likesArr = Array.isArray(story.likes) ? story.likes : [];
+  const commentsArr = Array.isArray(story.comments) ? story.comments : [];
+
   return {
     id: story.storyId,
     storyId: story.storyId,
@@ -36,6 +43,10 @@ const formatStory = (story, authorMap, currentUserId) => {
     caption: story.caption || '',
     time: formatRelativeTime(story.createdAt),
     seen: Array.isArray(story.viewedBy) && story.viewedBy.includes(currentUserId),
+    viewsCount: otherViewers.length,
+    likesCount: likesArr.length,
+    commentsCount: commentsArr.length,
+    isLiked: likesArr.includes(currentUserId),
     createdAt: story.createdAt,
   };
 };
@@ -160,14 +171,22 @@ const markStoryViewed = async (req, res) => {
       });
     }
 
-    if (!story.viewedBy.includes(currentUserId)) {
+    if (
+      String(story.userId) !== currentUserId &&
+      !story.viewedBy.includes(currentUserId)
+    ) {
       story.viewedBy.push(currentUserId);
       await story.save();
     }
 
+    const otherViewers = (story.viewedBy || []).filter(
+      (id) => String(id) !== String(story.userId)
+    );
+
     return res.status(200).json({
       success: true,
       message: 'Story viewed.',
+      viewsCount: otherViewers.length,
     });
   } catch (error) {
     console.error('MarkStoryViewed error:', error);
@@ -179,8 +198,246 @@ const markStoryViewed = async (req, res) => {
   }
 };
 
+/**
+ * POST /api/users/stories/:storyId/like (protected)
+ */
+const toggleStoryLike = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const story = await Story.findOne({ storyId: req.params.storyId });
+    if (!story) {
+      return res.status(404).json({ success: false, message: 'Story not found.' });
+    }
+
+    story.likes = Array.isArray(story.likes) ? story.likes : [];
+    const idx = story.likes.indexOf(currentUserId);
+    let isLiked = false;
+
+    if (idx >= 0) {
+      story.likes.splice(idx, 1);
+      isLiked = false;
+    } else {
+      story.likes.push(currentUserId);
+      isLiked = true;
+      await createNotification({
+        recipientId: story.userId,
+        actorId: currentUserId,
+        type: 'like',
+        text: 'liked your moment.',
+        postImage: story.image,
+      });
+    }
+
+    await story.save();
+    return res.status(200).json({
+      success: true,
+      isLiked,
+      likesCount: story.likes.length,
+    });
+  } catch (error) {
+    console.error('ToggleStoryLike error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while liking story.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * POST /api/users/stories/:storyId/comments (protected)
+ */
+const addStoryComment = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const text = String(req.body.text || '').trim();
+    if (!text) {
+      return res.status(400).json({
+        success: false,
+        message: 'Reply text cannot be empty.',
+      });
+    }
+
+    const story = await Story.findOne({ storyId: req.params.storyId });
+    if (!story) {
+      return res.status(404).json({ success: false, message: 'Story not found.' });
+    }
+
+    const actor = await User.findOne({ userId: currentUserId }).select(
+      'userId username fullName avatar'
+    );
+    const commentId = await generateSequentialId('comment', 'SCM');
+    const newComment = {
+      commentId,
+      userId: currentUserId,
+      username: actor?.username || 'user',
+      text: text.slice(0, 300),
+      createdAt: new Date(),
+    };
+
+    story.comments = Array.isArray(story.comments) ? story.comments : [];
+    story.comments.push(newComment);
+    await story.save();
+
+    await createNotification({
+      recipientId: story.userId,
+      actorId: currentUserId,
+      type: 'comment',
+      text: `replied to your moment: "${text.slice(0, 40)}"`,
+      postImage: story.image,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Reply sent!',
+      comment: {
+        id: newComment.commentId,
+        commentId: newComment.commentId,
+        userId: newComment.userId,
+        username: newComment.username,
+        name: actor?.fullName || newComment.username,
+        avatar: actor?.avatar || '',
+        text: newComment.text,
+        time: 'Just now',
+      },
+      commentsCount: story.comments.length,
+    });
+  } catch (error) {
+    console.error('AddStoryComment error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while replying to story.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * GET /api/users/stories/:storyId/insights (protected - owner only)
+ * Returns populated viewers (with liked flag), likesCount, and replies/comments.
+ */
+const getStoryInsights = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const story = await Story.findOne({ storyId: req.params.storyId });
+    if (!story) {
+      return res.status(404).json({ success: false, message: 'Story not found.' });
+    }
+    if (String(story.userId) !== currentUserId) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only the story owner can view story insights.',
+      });
+    }
+
+    const viewerIds = (story.viewedBy || []).filter(
+      (id) => String(id) !== currentUserId
+    );
+    const likeSet = new Set((story.likes || []).map(String));
+    const commentUserIds = (story.comments || []).map((c) => String(c.userId));
+    const allIds = [...new Set([...viewerIds, ...commentUserIds, ...likeSet])];
+
+    const users = await User.find({ userId: { $in: allIds } }).select(
+      'userId fullName username avatar verified'
+    );
+    const userMap = new Map(
+      users.map((u) => [
+        u.userId,
+        {
+          userId: u.userId,
+          name: u.fullName || u.username,
+          username: u.username || 'user',
+          avatar: u.avatar || '',
+          verified: Boolean(u.verified),
+        },
+      ])
+    );
+
+    const viewers = viewerIds
+      .map((id) => {
+        const u = userMap.get(String(id));
+        if (!u) return null;
+        return {
+          ...u,
+          liked: likeSet.has(String(id)),
+        };
+      })
+      .filter(Boolean);
+
+    const comments = (story.comments || []).map((c) => {
+      const u = userMap.get(String(c.userId)) || {
+        userId: c.userId,
+        name: c.username,
+        username: c.username,
+        avatar: '',
+        verified: false,
+      };
+      return {
+        ...u,
+        commentId: c.commentId,
+        text: c.text,
+        time: formatRelativeTime(c.createdAt),
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      insights: {
+        viewsCount: viewers.length,
+        likesCount: likeSet.size,
+        commentsCount: comments.length,
+        viewers,
+        comments,
+      },
+    });
+  } catch (error) {
+    console.error('GetStoryInsights error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while loading story insights.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * DELETE /api/users/stories/:storyId (protected - owner only)
+ */
+const deleteStory = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const story = await Story.findOne({ storyId: req.params.storyId });
+    if (!story) {
+      return res.status(404).json({ success: false, message: 'Story not found.' });
+    }
+    if (String(story.userId) !== currentUserId) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only delete your own stories.',
+      });
+    }
+
+    await Story.deleteOne({ storyId: req.params.storyId });
+    return res.status(200).json({
+      success: true,
+      message: 'Moment deleted.',
+    });
+  } catch (error) {
+    console.error('DeleteStory error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while deleting story.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   getStories,
   createStory,
   markStoryViewed,
+  toggleStoryLike,
+  addStoryComment,
+  getStoryInsights,
+  deleteStory,
 };

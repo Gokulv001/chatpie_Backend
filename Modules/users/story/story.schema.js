@@ -1,5 +1,16 @@
 const mongoose = require('mongoose');
 
+const storyCommentSchema = new mongoose.Schema(
+  {
+    commentId: { type: String, required: true },
+    userId: { type: String, required: true },
+    username: { type: String, required: true },
+    text: { type: String, required: true, trim: true, maxlength: 300 },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const storySchema = new mongoose.Schema(
   {
     storyId: {
@@ -25,6 +36,14 @@ const storySchema = new mongoose.Schema(
     },
     viewedBy: {
       type: [String],
+      default: [],
+    },
+    likes: {
+      type: [String],
+      default: [],
+    },
+    comments: {
+      type: [storyCommentSchema],
       default: [],
     },
     expiresAt: {
