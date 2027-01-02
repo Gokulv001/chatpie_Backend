@@ -190,9 +190,19 @@ const markAllRead = async (req, res) => {
   }
 };
 
+const isTargetPrivate = (userDoc) => {
+  if (!userDoc || !Array.isArray(userDoc.settings)) return false;
+  const setting = userDoc.settings.find(
+    (s) => s && s.key === 'privateAccount'
+  );
+  return Boolean(setting && setting.value === true);
+};
+
 /**
  * POST /api/users/notifications/follow/:targetUserId (protected)
- * Real Follow / Unfollow toggle that updates both users & creates a notification.
+ * Exact Instagram-style Follow / Request / Unfollow toggle:
+ * - Public account: follow / unfollow immediately
+ * - Private account: send follow_request (or cancel request) until target accepts
  */
 const toggleFollowUser = async (req, res) => {
   try {
@@ -220,40 +230,211 @@ const toggleFollowUser = async (req, res) => {
 
     me.following = Array.isArray(me.following) ? me.following : [];
     target.followers = Array.isArray(target.followers) ? target.followers : [];
+    target.followRequests = Array.isArray(target.followRequests)
+      ? target.followRequests
+      : [];
 
     const alreadyFollowing = me.following.includes(targetUserId);
 
     if (alreadyFollowing) {
       me.following = me.following.filter((id) => id !== targetUserId);
       target.followers = target.followers.filter((id) => id !== currentUserId);
-    } else {
-      me.following.push(targetUserId);
-      target.followers.push(currentUserId);
-      await createNotification({
-        recipientId: targetUserId,
-        actorId: currentUserId,
-        type: 'follow',
-        text: 'started following you.',
+      me.followingCount = me.following.length;
+      target.followersCount = target.followers.length;
+      await Promise.all([me.save(), target.save()]);
+
+      return res.status(200).json({
+        success: true,
+        isFollowing: false,
+        isRequested: false,
+        message: `Unfollowed @${target.username}`,
       });
     }
 
+    // Private account flow: send/cancel Follow Request instead of following immediately
+    if (isTargetPrivate(target)) {
+      const alreadyRequested = target.followRequests.includes(currentUserId);
+
+      if (alreadyRequested) {
+        target.followRequests = target.followRequests.filter(
+          (id) => id !== currentUserId
+        );
+        await target.save();
+        await Notification.deleteMany({
+          recipientId: targetUserId,
+          actorId: currentUserId,
+          type: 'follow_request',
+        });
+
+        return res.status(200).json({
+          success: true,
+          isFollowing: false,
+          isRequested: false,
+          message: 'Follow request cancelled.',
+        });
+      }
+
+      target.followRequests.push(currentUserId);
+      await target.save();
+
+      await createNotification({
+        recipientId: targetUserId,
+        actorId: currentUserId,
+        type: 'follow_request',
+        text: 'requested to follow you.',
+      });
+
+      return res.status(200).json({
+        success: true,
+        isFollowing: false,
+        isRequested: true,
+        message: `Follow request sent to @${target.username}`,
+      });
+    }
+
+    // Public account: follow immediately
+    me.following.push(targetUserId);
+    target.followers.push(currentUserId);
     me.followingCount = me.following.length;
     target.followersCount = target.followers.length;
 
     await Promise.all([me.save(), target.save()]);
+    await createNotification({
+      recipientId: targetUserId,
+      actorId: currentUserId,
+      type: 'follow',
+      text: 'started following you.',
+    });
 
     return res.status(200).json({
       success: true,
-      isFollowing: !alreadyFollowing,
-      message: !alreadyFollowing
-        ? `Following @${target.username}`
-        : `Unfollowed @${target.username}`,
+      isFollowing: true,
+      isRequested: false,
+      message: `Following @${target.username}`,
     });
   } catch (error) {
     console.error('ToggleFollowUser error:', error);
     return res.status(500).json({
       success: false,
       message: 'Server error while updating follow status.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * POST /api/users/notifications/follow-requests/:requesterId/accept (protected)
+ * Accepts a pending private follow request -> requester becomes a follower.
+ */
+const acceptFollowRequest = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const requesterId = String(req.params.requesterId);
+
+    const [me, requester] = await Promise.all([
+      User.findOne({ userId: currentUserId }),
+      User.findOne({ userId: requesterId }),
+    ]);
+
+    if (!me || !requester) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    me.followRequests = Array.isArray(me.followRequests) ? me.followRequests : [];
+    me.followers = Array.isArray(me.followers) ? me.followers : [];
+    requester.following = Array.isArray(requester.following) ? requester.following : [];
+
+    me.followRequests = me.followRequests.filter((id) => id !== requesterId);
+    if (!me.followers.includes(requesterId)) {
+      me.followers.push(requesterId);
+    }
+    if (!requester.following.includes(currentUserId)) {
+      requester.following.push(currentUserId);
+    }
+
+    me.followersCount = me.followers.length;
+    requester.followingCount = requester.following.length;
+
+    await Promise.all([me.save(), requester.save()]);
+
+    // Convert follow_request notification into a normal follow notification
+    await Notification.updateMany(
+      {
+        recipientId: currentUserId,
+        actorId: requesterId,
+        type: 'follow_request',
+      },
+      {
+        $set: {
+          type: 'follow',
+          text: 'started following you.',
+          isRead: true,
+        },
+      }
+    );
+
+    // Notify the requester that their request was accepted
+    await createNotification({
+      recipientId: requesterId,
+      actorId: currentUserId,
+      type: 'follow',
+      text: 'accepted your follow request.',
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Accepted @${requester.username}'s follow request.`,
+    });
+  } catch (error) {
+    console.error('AcceptFollowRequest error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while accepting follow request.',
+      error: error.message,
+    });
+  }
+};
+
+/**
+ * POST /api/users/notifications/follow-requests/:requesterId/delete (protected)
+ * Deletes / declines a pending private follow request.
+ */
+const deleteFollowRequest = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const requesterId = String(req.params.requesterId);
+
+    const me = await User.findOne({ userId: currentUserId });
+    if (!me) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    me.followRequests = Array.isArray(me.followRequests)
+      ? me.followRequests.filter((id) => id !== requesterId)
+      : [];
+    await me.save();
+
+    await Notification.deleteMany({
+      recipientId: currentUserId,
+      actorId: requesterId,
+      type: 'follow_request',
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Follow request deleted.',
+    });
+  } catch (error) {
+    console.error('DeleteFollowRequest error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while deleting follow request.',
       error: error.message,
     });
   }
@@ -344,6 +525,8 @@ module.exports = {
   getNotifications,
   markAllRead,
   toggleFollowUser,
+  acceptFollowRequest,
+  deleteFollowRequest,
   registerPushToken,
   unregisterPushToken,
   getPushStatus,

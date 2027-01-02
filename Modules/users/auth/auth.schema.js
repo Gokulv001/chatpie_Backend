@@ -88,6 +88,10 @@ const userAuthSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
+    followRequests: {
+      type: [String],
+      default: [],
+    },
     fcmTokens: {
       type: [String],
       default: [],

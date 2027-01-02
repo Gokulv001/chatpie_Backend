@@ -198,8 +198,12 @@ const getUserProfileById = async (req, res) => {
     const isFollowing = Array.isArray(me?.following)
       ? me.following.includes(targetUserId)
       : false;
+    const isRequested = Array.isArray(target.followRequests)
+      ? target.followRequests.includes(currentUserId)
+      : false;
     const isPrivate = isUserPrivate(target);
     const isLocked = isPrivate && !isOwnProfile && !isFollowing;
+    const canMessage = !isPrivate || isOwnProfile || isFollowing;
 
     let posts = [];
     if (!isLocked) {
@@ -236,8 +240,10 @@ const getUserProfileById = async (req, res) => {
         postsCount: totalPostsCount,
         isOwnProfile,
         isFollowing,
+        isRequested,
         isPrivate,
         isLocked,
+        canMessage,
       },
       posts,
     });
