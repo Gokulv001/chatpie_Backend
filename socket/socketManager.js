@@ -670,14 +670,6 @@ const initializeSocket = (server) => {
           startedAt: Date.now(),
           answeredAt: null,
         });
-        if (callPayload.conversationId) {
-          const label = callPayload.callType === 'video' ? 'Video call' : 'Voice call';
-          logCallMessage({
-            conversationId: callPayload.conversationId,
-            senderId: userId,
-            text: `${label} started`,
-          });
-        }
         emitToUser(targetId, 'incoming_call', callPayload);
 
         // Also send FCM push notification for outside incoming call alerts
@@ -711,6 +703,14 @@ const initializeSocket = (server) => {
       const existing = callId ? activeCalls.get(String(callId)) : null;
       if (existing) {
         existing.answeredAt = Date.now();
+        if (existing.conversationId) {
+          const label = existing.callType === 'video' ? 'Video call' : 'Voice call';
+          logCallMessage({
+            conversationId: existing.conversationId,
+            senderId: existing.users[0] || userId,
+            text: `${label} started`,
+          });
+        }
       }
       if (targetUserId) {
         emitToUser(String(targetUserId), 'call_accepted', {
@@ -753,13 +753,13 @@ const initializeSocket = (server) => {
         : 0;
       const finalSecs = Math.max(Number(duration) || 0, serverSecs);
       if (convId) {
+        const wasAnswered = Boolean(existing?.answeredAt) || Number(duration) > 0;
         logCallMessage({
           conversationId: convId,
           senderId: userId,
-          text:
-            finalSecs > 0
-              ? `${label} ended · ${formatCallDuration(finalSecs)}`
-              : `${label} ended`,
+          text: wasAnswered
+            ? `${label} ended · ${formatCallDuration(finalSecs)}`
+            : `Missed ${label.toLowerCase()}`,
         });
       }
       if (targetUserId) {
