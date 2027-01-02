@@ -260,8 +260,85 @@ const getUserProfileById = async (req, res) => {
   }
 };
 
+/**
+ * GET /api/users/profile/:targetUserId/connections?type=followers|following (protected)
+ * Returns populated followers and following user lists (respects private accounts).
+ */
+const getUserConnections = async (req, res) => {
+  try {
+    const currentUserId = String(req.user.userId);
+    const targetUserId = String(req.params.targetUserId);
+
+    const [target, me] = await Promise.all([
+      User.findOne({ userId: targetUserId }).select(
+        'userId username fullName followers following settings'
+      ),
+      User.findOne({ userId: currentUserId }).select('following'),
+    ]);
+
+    if (!target) {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found.',
+      });
+    }
+
+    const isOwnProfile = currentUserId === targetUserId;
+    const isFollowing = Array.isArray(me?.following)
+      ? me.following.includes(targetUserId)
+      : false;
+    const isLocked = isUserPrivate(target) && !isOwnProfile && !isFollowing;
+
+    if (isLocked) {
+      return res.status(200).json({
+        success: true,
+        isLocked: true,
+        followers: [],
+        following: [],
+      });
+    }
+
+    const followerIds = Array.isArray(target.followers) ? target.followers : [];
+    const followingIds = Array.isArray(target.following) ? target.following : [];
+    const allIds = [...new Set([...followerIds, ...followingIds])];
+
+    const docs = await User.find({ userId: { $in: allIds } }).select(
+      'userId fullName username avatar bio verified'
+    );
+    const userMap = new Map(
+      docs.map((u) => [
+        u.userId,
+        {
+          userId: u.userId,
+          name: u.fullName || u.username,
+          fullName: u.fullName || '',
+          username: u.username || 'user',
+          avatar: u.avatar || '',
+          bio: u.bio || '',
+          verified: Boolean(u.verified),
+        },
+      ])
+    );
+
+    return res.status(200).json({
+      success: true,
+      isLocked: false,
+      followers: followerIds.map((id) => userMap.get(String(id))).filter(Boolean),
+      following: followingIds.map((id) => userMap.get(String(id))).filter(Boolean),
+    });
+  } catch (error) {
+    console.error('GetUserConnections error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error while fetching followers/following.',
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   getProfile,
   getUserProfileById,
+  getUserConnections,
   updateProfile,
 };
