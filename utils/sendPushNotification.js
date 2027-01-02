@@ -28,6 +28,7 @@ const sendPushNotification = async ({
       'userId fcmTokens settings'
     );
     if (!user || !isPushEnabled(user)) {
+      console.log(`[FCM] Skipped push for ${recipientId}: push_disabled_or_no_user`);
       return { sent: false, reason: 'push_disabled_or_no_user' };
     }
 
@@ -35,6 +36,7 @@ const sendPushNotification = async ({
       ? user.fcmTokens.filter(Boolean)
       : [];
     if (tokens.length === 0) {
+      console.log(`[FCM] Skipped push for ${recipientId}: no_tokens`);
       return { sent: false, reason: 'no_tokens' };
     }
 
@@ -43,6 +45,8 @@ const sendPushNotification = async ({
     Object.entries(data || {}).forEach(([k, v]) => {
       stringData[k] = v === undefined || v === null ? '' : String(v);
     });
+
+    const isIncomingCall = stringData.type === 'incoming_call';
 
     const response = await messaging.sendEachForMulticast({
       tokens,
@@ -54,9 +58,11 @@ const sendPushNotification = async ({
       android: {
         priority: 'high',
         notification: {
-          channelId: 'chatpie_default',
+          channelId: isIncomingCall ? 'incoming_calls' : 'chatpie_default',
           color: '#2563EB',
           sound: 'default',
+          visibility: 'public',
+          priority: isIncomingCall ? 'max' : 'high',
         },
       },
       apns: {
@@ -73,6 +79,7 @@ const sendPushNotification = async ({
     response.responses.forEach((resp, idx) => {
       if (!resp.success) {
         const code = resp.error?.code || '';
+        console.log(`[FCM] Send failed for ${recipientId}: ${code} - ${resp.error?.message || ''}`);
         if (
           code === 'messaging/invalid-registration-token' ||
           code === 'messaging/registration-token-not-registered'
@@ -88,6 +95,10 @@ const sendPushNotification = async ({
         { $pull: { fcmTokens: { $in: staleTokens } } }
       );
     }
+
+    console.log(
+      `[FCM] Push sent to ${recipientId}: ${response.successCount} ok, ${response.failureCount} failed (type=${stringData.type || 'general'})`
+    );
 
     return {
       sent: true,
