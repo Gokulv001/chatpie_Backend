@@ -34,6 +34,21 @@ const storySchema = new mongoose.Schema(
       trim: true,
       maxlength: 250,
     },
+    filterOverlay: {
+      type: String,
+      default: '',
+    },
+    textOverlay: {
+      text: { type: String, default: '', trim: true, maxlength: 200 },
+      color: { type: String, default: '#FFFFFF' },
+      style: { type: String, default: 'classic' },
+      position: { type: String, default: 'center' },
+    },
+    sticker: {
+      type: String,
+      default: '',
+      maxlength: 40,
+    },
     viewedBy: {
       type: [String],
       default: [],

@@ -41,6 +41,17 @@ const formatStory = (story, authorMap, currentUserId) => {
     },
     image: story.image,
     caption: story.caption || '',
+    filterOverlay: story.filterOverlay || '',
+    textOverlay:
+      story.textOverlay && story.textOverlay.text
+        ? {
+            text: story.textOverlay.text,
+            color: story.textOverlay.color || '#FFFFFF',
+            style: story.textOverlay.style || 'classic',
+            position: story.textOverlay.position || 'center',
+          }
+        : null,
+    sticker: story.sticker || '',
     time: formatRelativeTime(story.createdAt),
     seen: Array.isArray(story.viewedBy) && story.viewedBy.includes(currentUserId),
     viewsCount: otherViewers.length,
@@ -118,7 +129,7 @@ const getStories = async (req, res) => {
 const createStory = async (req, res) => {
   try {
     const currentUserId = String(req.user.userId);
-    const { image, caption } = req.body;
+    const { image, caption, filterOverlay, textOverlay, sticker } = req.body;
 
     if (!image?.trim()) {
       return res.status(400).json({
@@ -133,6 +144,17 @@ const createStory = async (req, res) => {
       userId: currentUserId,
       image: String(image).trim(),
       caption: String(caption || '').trim(),
+      filterOverlay: String(filterOverlay || '').trim(),
+      textOverlay:
+        textOverlay && textOverlay.text
+          ? {
+              text: String(textOverlay.text).trim().slice(0, 200),
+              color: String(textOverlay.color || '#FFFFFF').trim(),
+              style: String(textOverlay.style || 'classic').trim(),
+              position: String(textOverlay.position || 'center').trim(),
+            }
+          : undefined,
+      sticker: String(sticker || '').trim().slice(0, 40),
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
 
