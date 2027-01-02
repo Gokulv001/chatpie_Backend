@@ -9,10 +9,41 @@ const sendPushNotification = require('../utils/sendPushNotification');
 let io = null;
 // Map<userId, Set<socketId>> to support multi-device presence cleanly
 const onlineUsers = new Map();
+// Users who turned OFF "Show Activity Status" in Settings
+const hiddenActivityUsers = new Set();
 // Map<userId, { excludeUserId, requestedAt }> for live ShareChat-style Shake matching
 const shakeQueue = new Map();
 // Map<roomId, { users: [userA, userB], createdAt }> for zero-history ephemeral Shake chats
 const activeShakeRooms = new Map();
+
+const isActivityVisibleFromDoc = (userDoc) => {
+  if (!userDoc || !Array.isArray(userDoc.settings)) return true;
+  const entry = userDoc.settings.find((s) => s && s.key === 'activityStatus');
+  return entry ? entry.value !== false : true;
+};
+
+const getVisibleOnlineUserIds = () =>
+  Array.from(onlineUsers.keys()).filter((id) => !hiddenActivityUsers.has(id));
+
+const setUserActivityVisibility = (userId, isVisible) => {
+  const key = String(userId || '');
+  if (!key) return;
+  if (isVisible) {
+    hiddenActivityUsers.delete(key);
+    if (onlineUsers.has(key) && io) {
+      io.emit('user_online', { userId: key, online: true });
+    }
+  } else {
+    hiddenActivityUsers.add(key);
+    if (io) {
+      io.emit('user_offline', {
+        userId: key,
+        online: false,
+        lastSeenAt: new Date().toISOString(),
+      });
+    }
+  }
+};
 
 const endUserShakeRooms = (userId, reason = 'Partner left the chat.') => {
   for (const [roomId, room] of activeShakeRooms.entries()) {
@@ -57,7 +88,7 @@ const formatSocketUser = (u) => ({
   avatar: u.avatar || '',
   bio: u.bio || '',
   verified: Boolean(u.verified),
-  online: isUserOnline(u.userId),
+  online: !hiddenActivityUsers.has(u.userId) && isUserOnline(u.userId),
 });
 
 const formatSocketMessage = (msg) => ({
@@ -162,13 +193,32 @@ const initializeSocket = (server) => {
     if (!onlineUsers.has(userId)) {
       onlineUsers.set(userId, new Set());
     }
+    const isFirstSocket = onlineUsers.get(userId).size === 0;
     onlineUsers.get(userId).add(socket.id);
 
-    if (onlineUsers.get(userId).size === 1) {
-      io.emit('user_online', { userId, online: true });
-    }
+    // Send only users who have Show Activity Status ON
+    socket.emit('online_users', { userIds: getVisibleOnlineUserIds() });
 
-    socket.emit('online_users', { userIds: getOnlineUserIds() });
+    // Check this user's activityStatus setting before broadcasting user_online
+    User.findOne({ userId })
+      .select('settings')
+      .then((userDoc) => {
+        const visible = isActivityVisibleFromDoc(userDoc);
+        if (visible) {
+          hiddenActivityUsers.delete(userId);
+          if (isFirstSocket) {
+            io.emit('user_online', { userId, online: true });
+          }
+        } else {
+          hiddenActivityUsers.add(userId);
+          io.emit('user_offline', {
+            userId,
+            online: false,
+            lastSeenAt: new Date().toISOString(),
+          });
+        }
+      })
+      .catch(() => {});
 
     // WhatsApp-style auto-delivery: mark queued offline messages as delivered when data turns back ON
     (async () => {
@@ -647,6 +697,8 @@ module.exports = {
   getIO,
   isUserOnline,
   getOnlineUserIds,
+  getVisibleOnlineUserIds,
+  setUserActivityVisibility,
   emitToUser,
   emitToConversation,
 };

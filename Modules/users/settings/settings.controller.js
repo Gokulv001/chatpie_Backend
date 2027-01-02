@@ -102,6 +102,14 @@ const updateSettings = async (req, res) => {
     user.settings = objectToSettingsArray(currentMap);
     await user.save();
 
+    // Immediately broadcast online/offline change when Show Activity Status is toggled
+    if (Object.prototype.hasOwnProperty.call(req.body, 'activityStatus')) {
+      try {
+        const { setUserActivityVisibility } = require('../../../socket/socketManager');
+        setUserActivityVisibility(user.userId, Boolean(currentMap.activityStatus));
+      } catch {}
+    }
+
     return res.status(200).json({
       success: true,
       message: 'Settings updated.',

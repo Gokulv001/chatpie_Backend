@@ -48,6 +48,12 @@ const formatMessage = (msg) => ({
   }),
 });
 
+const isUserActivityVisible = (userDoc) => {
+  if (!userDoc || !Array.isArray(userDoc.settings)) return true;
+  const entry = userDoc.settings.find((s) => s && s.key === 'activityStatus');
+  return entry ? entry.value !== false : true;
+};
+
 const formatConversation = (conv, userMap, currentUserId) => {
   const otherId =
     (conv.participants || []).find((id) => id !== currentUserId) ||
@@ -78,7 +84,9 @@ const formatConversation = (conv, userMap, currentUserId) => {
       username: conv.isGroup ? conv.groupName : otherUser.username,
       avatar: conv.isGroup ? conv.groupAvatar || '' : otherUser.avatar || '',
       verified: conv.isGroup ? false : Boolean(otherUser.verified),
-      online: conv.isGroup ? false : isUserOnline(otherUser.userId),
+      online: conv.isGroup
+        ? false
+        : isUserActivityVisible(otherUser) && isUserOnline(otherUser.userId),
     },
     lastMessage: conv.lastMessageText || 'Say hello 👋',
     lastMessageSenderId: conv.lastMessageSenderId || '',
@@ -121,7 +129,7 @@ const searchUsers = async (req, res) => {
         username: u.username,
         avatar: u.avatar || '',
         verified: Boolean(u.verified),
-        online: isUserOnline(u.userId),
+        online: isUserActivityVisible(u) && isUserOnline(u.userId),
       })),
     });
   } catch (error) {
@@ -151,7 +159,7 @@ const getConversations = async (req, res) => {
       ...new Set(conversations.flatMap((c) => c.participants || [])),
     ];
     const users = await User.find({ userId: { $in: participantIds } }).select(
-      'userId fullName username avatar verified'
+      'userId fullName username avatar verified settings'
     );
     const userMap = new Map(users.map((u) => [u.userId, u]));
 
