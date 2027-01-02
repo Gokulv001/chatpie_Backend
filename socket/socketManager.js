@@ -696,9 +696,14 @@ const initializeSocket = (server) => {
           body: `${callPayload.fromUser.name} is calling you on ChatPie`,
           data: {
             type: 'incoming_call',
+            callId: callPayload.callId,
             callType: callPayload.callType,
             conversationId: callPayload.conversationId,
             callerId: userId,
+            callerName: callPayload.fromUser.name,
+            callerUsername: callPayload.fromUser.username,
+            callerAvatar: callPayload.fromUser.avatar || '',
+            callerVerified: String(Boolean(callPayload.fromUser.verified)),
           },
         }).catch(() => {});
 
