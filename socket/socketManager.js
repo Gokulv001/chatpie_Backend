@@ -11,6 +11,24 @@ let io = null;
 const onlineUsers = new Map();
 // Map<userId, { excludeUserId, requestedAt }> for live ShareChat-style Shake matching
 const shakeQueue = new Map();
+// Map<roomId, { users: [userA, userB], createdAt }> for zero-history ephemeral Shake chats
+const activeShakeRooms = new Map();
+
+const endUserShakeRooms = (userId, reason = 'Partner left the chat.') => {
+  for (const [roomId, room] of activeShakeRooms.entries()) {
+    if (room.users.includes(userId)) {
+      const partnerId = room.users.find((id) => id !== userId);
+      activeShakeRooms.delete(roomId);
+      if (partnerId) {
+        emitToUser(partnerId, 'shake_ended', {
+          roomId,
+          endedBy: userId,
+          message: reason,
+        });
+      }
+    }
+  }
+};
 
 const isUserOnline = (userId) => {
   const sockets = onlineUsers.get(String(userId));
@@ -163,15 +181,27 @@ const initializeSocket = (server) => {
       }
     });
 
-    // Real-time Socket.IO ShareChat-style Shake & Match
+    // Real-time Ephemeral ShareChat-style Shake & Match (ZERO history saved in MongoDB)
     socket.on('shake_find', async ({ excludeUserId = '' } = {}) => {
       try {
-        // 1. First try pairing with another user actively shaking right now!
+        // End any previous active ephemeral shake chat for this user cleanly
+        endUserShakeRooms(userId, 'Partner started a new shake.');
+
+        // Look ONLY for another person actively shaking right now!
         let livePartnerId = null;
         for (const [candidateId] of shakeQueue.entries()) {
-          if (candidateId !== userId && candidateId !== excludeUserId) {
-            livePartnerId = candidateId;
-            break;
+          if (candidateId !== userId && isUserOnline(candidateId)) {
+            if (!excludeUserId || candidateId !== excludeUserId || shakeQueue.size === 1) {
+              livePartnerId = candidateId;
+              break;
+            }
+          }
+        }
+
+        // Remove stale offline entries from shakeQueue
+        for (const [candidateId] of shakeQueue.entries()) {
+          if (!isUserOnline(candidateId)) {
+            shakeQueue.delete(candidateId);
           }
         }
 
@@ -179,70 +209,44 @@ const initializeSocket = (server) => {
           shakeQueue.delete(livePartnerId);
           shakeQueue.delete(userId);
 
-          const [meDoc, partnerDoc, conv] = await Promise.all([
+          const [meDoc, partnerDoc] = await Promise.all([
             User.findOne({ userId }).select('userId fullName username avatar bio verified'),
             User.findOne({ userId: livePartnerId }).select(
               'userId fullName username avatar bio verified'
             ),
-            ensureOneToOneConversation(userId, livePartnerId),
           ]);
 
           if (meDoc && partnerDoc) {
+            const roomId = `SHAKE_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            activeShakeRooms.set(roomId, {
+              users: [userId, livePartnerId],
+              createdAt: Date.now(),
+            });
+
             emitToUser(userId, 'shake_matched', {
-              conversationId: conv.conversationId,
+              roomId,
+              ephemeral: true,
               user: formatSocketUser(partnerDoc),
               liveMatch: true,
-              message: `Live match with @${partnerDoc.username}!`,
+              message: `Connected with @${partnerDoc.username}!`,
             });
             emitToUser(livePartnerId, 'shake_matched', {
-              conversationId: conv.conversationId,
+              roomId,
+              ephemeral: true,
               user: formatSocketUser(meDoc),
               liveMatch: true,
-              message: `Live match with @${meDoc.username}!`,
+              message: `Connected with @${meDoc.username}!`,
             });
             return;
           }
         }
 
-        // 2. Put user briefly in queue & pick a random real user (prefers online users)
+        // Nobody else shaking right now -> keep user waiting live in shakeQueue
         shakeQueue.set(userId, { excludeUserId, requestedAt: Date.now() });
-
-        const excludedIds = [userId];
-        if (excludeUserId) excludedIds.push(excludeUserId);
-
-        let candidates = await User.find({
-          userId: { $nin: excludedIds },
-        }).select('userId fullName username avatar bio verified');
-
-        if (candidates.length === 0 && excludeUserId) {
-          candidates = await User.find({
-            userId: { $ne: userId },
-          }).select('userId fullName username avatar bio verified');
-        }
-
-        if (candidates.length === 0) {
-          shakeQueue.delete(userId);
-          socket.emit('shake_no_match', {
-            message: 'No other users available right now. Invite a friend to join!',
-          });
-          return;
-        }
-
-        const enriched = candidates.map(formatSocketUser);
-        const onlinePool = enriched.filter((u) => u.online);
-        const pool = onlinePool.length > 0 ? onlinePool : enriched;
-        const picked = pool[Math.floor(Math.random() * pool.length)];
-
-        const conv = await ensureOneToOneConversation(userId, picked.userId);
-        shakeQueue.delete(userId);
-
-        socket.emit('shake_matched', {
-          conversationId: conv.conversationId,
-          user: picked,
-          liveMatch: picked.online,
-          message: picked.online
-            ? `Matched with @${picked.username} (Online now!)`
-            : `Matched with @${picked.username}`,
+        socket.emit('shake_waiting', {
+          waiting: true,
+          queueCount: shakeQueue.size,
+          message: 'Waiting for someone else to shake right now...',
         });
       } catch (err) {
         console.error('[Socket.IO] shake_find error:', err.message);
@@ -255,6 +259,67 @@ const initializeSocket = (server) => {
 
     socket.on('shake_cancel', () => {
       shakeQueue.delete(userId);
+    });
+
+    // Ephemeral real-time message relay for Shake & Chat (NO MongoDB write, ZERO history)
+    socket.on('shake_message', ({ roomId = '', text = '' } = {}, callback) => {
+      const room = activeShakeRooms.get(String(roomId));
+      const cleanText = String(text || '').trim();
+      if (!room || !room.users.includes(userId) || !cleanText) {
+        callback?.({ success: false, message: 'Chat session ended.' });
+        return;
+      }
+
+      const partnerId = room.users.find((id) => id !== userId);
+      const now = new Date();
+      const message = {
+        id: `SMSG_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        roomId: String(roomId),
+        senderId: userId,
+        text: cleanText,
+        createdAt: now.toISOString(),
+        time: now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      };
+
+      if (partnerId) {
+        emitToUser(partnerId, 'shake_message', message);
+      }
+      callback?.({ success: true, message });
+    });
+
+    socket.on('shake_typing_start', ({ roomId = '' } = {}) => {
+      const room = activeShakeRooms.get(String(roomId));
+      if (!room || !room.users.includes(userId)) return;
+      const partnerId = room.users.find((id) => id !== userId);
+      if (partnerId) emitToUser(partnerId, 'shake_typing_start', { roomId });
+    });
+
+    socket.on('shake_typing_stop', ({ roomId = '' } = {}) => {
+      const room = activeShakeRooms.get(String(roomId));
+      if (!room || !room.users.includes(userId)) return;
+      const partnerId = room.users.find((id) => id !== userId);
+      if (partnerId) emitToUser(partnerId, 'shake_typing_stop', { roomId });
+    });
+
+    socket.on('shake_end_chat', ({ roomId = '' } = {}) => {
+      const key = String(roomId);
+      const room = activeShakeRooms.get(key);
+      if (room && room.users.includes(userId)) {
+        const partnerId = room.users.find((id) => id !== userId);
+        activeShakeRooms.delete(key);
+        if (partnerId) {
+          emitToUser(partnerId, 'shake_ended', {
+            roomId: key,
+            endedBy: userId,
+            message: 'Partner ended the chat. No history saved.',
+          });
+        }
+      }
+      socket.emit('shake_ended', {
+        roomId: key,
+        endedBy: userId,
+        message: 'Chat ended. No history saved.',
+      });
     });
 
     // Real-time Socket.IO Message Send (persists to MongoDB + broadcasts)
@@ -518,6 +583,7 @@ const initializeSocket = (server) => {
         userSockets.delete(socket.id);
         if (userSockets.size === 0) {
           onlineUsers.delete(userId);
+          endUserShakeRooms(userId, 'Partner went offline. No history saved.');
           io.emit('user_offline', {
             userId,
             online: false,
