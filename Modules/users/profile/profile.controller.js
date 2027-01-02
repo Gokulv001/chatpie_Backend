@@ -30,7 +30,7 @@ const calculateProfileCompletion = (user) => {
   };
 };
 
-const formatProfile = (user) => ({
+const formatProfile = (user, postsCount = 0) => ({
   userId: user.userId,
   fullName: user.fullName || '',
   name: user.fullName || '',
@@ -44,7 +44,7 @@ const formatProfile = (user) => ({
   verified: Boolean(user.verified),
   followers: user.followersCount || 0,
   following: user.followingCount || 0,
-  postsCount: 0,
+  postsCount,
   createdAt: user.createdAt,
   profileCompletion: calculateProfileCompletion(user),
 });
@@ -62,9 +62,11 @@ const getProfile = async (req, res) => {
       });
     }
 
+    const postsCount = await Post.countDocuments({ userId: user.userId });
+
     return res.status(200).json({
       success: true,
-      user: formatProfile(user),
+      user: formatProfile(user, postsCount),
     });
   } catch (error) {
     console.error('GetProfile error:', error);
@@ -157,11 +159,12 @@ const updateProfile = async (req, res) => {
     }
 
     await user.save();
+    const postsCount = await Post.countDocuments({ userId: user.userId });
 
     return res.status(200).json({
       success: true,
       message: 'Profile updated successfully.',
-      user: formatProfile(user),
+      user: formatProfile(user, postsCount),
     });
   } catch (error) {
     console.error('UpdateProfile error:', error);

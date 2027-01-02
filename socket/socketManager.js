@@ -25,7 +25,7 @@ const formatCallDuration = (secs = 0) => {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 };
 
-const logCallMessage = async ({ conversationId, senderId, text }) => {
+const logCallMessage = async ({ conversationId, senderId, text, markUnread = false }) => {
   try {
     const convId = String(conversationId || '');
     if (!convId || !senderId || !text) return null;
@@ -47,6 +47,18 @@ const logCallMessage = async ({ conversationId, senderId, text }) => {
     conv.lastMessageText = String(text).slice(0, 120);
     conv.lastMessageSenderId = String(senderId);
     conv.lastMessageAt = new Date();
+
+    // Mark missed calls as unread for the recipient who missed it
+    if (markUnread) {
+      const recipients = (conv.participants || []).filter(
+        (pid) => String(pid) !== String(senderId)
+      );
+      recipients.forEach((pid) => {
+        const currentUnread = conv.unreadCounts?.get?.(pid) || 0;
+        conv.unreadCounts.set(pid, currentUnread + 1);
+      });
+    }
+
     await conv.save();
 
     const formatted = formatSocketMessage(msg);
@@ -81,10 +93,12 @@ const endUserActiveCalls = (userId, reason = 'network_lost') => {
           ? `${label} ended · ${formatCallDuration(durationSecs)}`
           : `Missed ${label.toLowerCase()}`;
       if (call.conversationId) {
+        const callerId = call.users[0] || userId;
         logCallMessage({
           conversationId: call.conversationId,
-          senderId: userId,
+          senderId: durationSecs > 0 ? userId : callerId,
           text: logText,
+          markUnread: durationSecs <= 0,
         });
       }
       if (partnerId) {
@@ -727,10 +741,12 @@ const initializeSocket = (server) => {
       const convId = conversationId || existing?.conversationId || '';
       const label = existing?.callType === 'video' ? 'video call' : 'voice call';
       if (convId) {
+        const callerId = existing?.users?.[0] || userId;
         logCallMessage({
           conversationId: convId,
-          senderId: userId,
+          senderId: callerId,
           text: `Missed ${label}`,
+          markUnread: true,
         });
       }
       if (targetUserId) {
@@ -754,12 +770,14 @@ const initializeSocket = (server) => {
       const finalSecs = Math.max(Number(duration) || 0, serverSecs);
       if (convId) {
         const wasAnswered = Boolean(existing?.answeredAt) || Number(duration) > 0;
+        const callerId = existing?.users?.[0] || userId;
         logCallMessage({
           conversationId: convId,
-          senderId: userId,
+          senderId: wasAnswered ? userId : callerId,
           text: wasAnswered
             ? `${label} ended · ${formatCallDuration(finalSecs)}`
             : `Missed ${label.toLowerCase()}`,
+          markUnread: !wasAnswered,
         });
       }
       if (targetUserId) {
