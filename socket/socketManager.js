@@ -18,11 +18,75 @@ const activeShakeRooms = new Map();
 // Map<callId, { users: [callerId, calleeId], conversationId, callType, startedAt }>
 const activeCalls = new Map();
 
+const formatCallDuration = (secs = 0) => {
+  const total = Math.max(0, Math.floor(Number(secs) || 0));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+};
+
+const logCallMessage = async ({ conversationId, senderId, text }) => {
+  try {
+    const convId = String(conversationId || '');
+    if (!convId || !senderId || !text) return null;
+
+    const conv = await Conversation.findOne({ conversationId: convId });
+    if (!conv) return null;
+
+    const messageId = await generateSequentialId('message', 'MSG');
+    const msg = await Message.create({
+      messageId,
+      conversationId: convId,
+      senderId: String(senderId),
+      type: 'call',
+      text: String(text),
+      deliveredTo: conv.participants || [String(senderId)],
+      seenBy: [String(senderId)],
+    });
+
+    conv.lastMessageText = String(text).slice(0, 120);
+    conv.lastMessageSenderId = String(senderId);
+    conv.lastMessageAt = new Date();
+    await conv.save();
+
+    const formatted = formatSocketMessage(msg);
+    emitToConversation(convId, 'receive_message', formatted);
+
+    (conv.participants || []).forEach((pid) => {
+      emitToUser(pid, 'conversation_updated', {
+        conversationId: convId,
+        lastMessage: conv.lastMessageText,
+        lastMessageAt: conv.lastMessageAt,
+      });
+    });
+
+    return formatted;
+  } catch (err) {
+    console.error('[Socket.IO] logCallMessage error:', err.message);
+    return null;
+  }
+};
+
 const endUserActiveCalls = (userId, reason = 'network_lost') => {
   for (const [callId, call] of activeCalls.entries()) {
     if (call.users.includes(userId)) {
       const partnerId = call.users.find((id) => id !== userId);
       activeCalls.delete(callId);
+      const label = call.callType === 'video' ? 'Video call' : 'Voice call';
+      const durationSecs = call.answeredAt
+        ? Math.floor((Date.now() - call.answeredAt) / 1000)
+        : 0;
+      const logText =
+        durationSecs > 0
+          ? `${label} ended · ${formatCallDuration(durationSecs)}`
+          : `Missed ${label.toLowerCase()}`;
+      if (call.conversationId) {
+        logCallMessage({
+          conversationId: call.conversationId,
+          senderId: userId,
+          text: logText,
+        });
+      }
       if (partnerId) {
         emitToUser(partnerId, 'call_ended', {
           callId,
@@ -604,7 +668,16 @@ const initializeSocket = (server) => {
           conversationId: callPayload.conversationId,
           callType: callPayload.callType,
           startedAt: Date.now(),
+          answeredAt: null,
         });
+        if (callPayload.conversationId) {
+          const label = callPayload.callType === 'video' ? 'Video call' : 'Voice call';
+          logCallMessage({
+            conversationId: callPayload.conversationId,
+            senderId: userId,
+            text: `${label} started`,
+          });
+        }
         emitToUser(targetId, 'incoming_call', callPayload);
 
         // Also send FCM push notification for outside incoming call alerts
@@ -635,6 +708,10 @@ const initializeSocket = (server) => {
     });
 
     socket.on('accept_call', ({ targetUserId, callId, conversationId } = {}) => {
+      const existing = callId ? activeCalls.get(String(callId)) : null;
+      if (existing) {
+        existing.answeredAt = Date.now();
+      }
       if (targetUserId) {
         emitToUser(String(targetUserId), 'call_accepted', {
           callId,
@@ -645,22 +722,50 @@ const initializeSocket = (server) => {
     });
 
     socket.on('reject_call', ({ targetUserId, callId, conversationId } = {}) => {
+      const existing = callId ? activeCalls.get(String(callId)) : null;
       if (callId) activeCalls.delete(String(callId));
+      const convId = conversationId || existing?.conversationId || '';
+      const label = existing?.callType === 'video' ? 'video call' : 'voice call';
+      if (convId) {
+        logCallMessage({
+          conversationId: convId,
+          senderId: userId,
+          text: `Missed ${label}`,
+        });
+      }
       if (targetUserId) {
         emitToUser(String(targetUserId), 'call_rejected', {
           callId,
-          conversationId,
+          conversationId: convId,
           byUserId: userId,
         });
       }
     });
 
-    socket.on('end_call', ({ targetUserId, callId, conversationId } = {}) => {
+    socket.on('end_call', ({ targetUserId, callId, conversationId, duration = 0, callType } = {}) => {
+      const existing = callId ? activeCalls.get(String(callId)) : null;
       if (callId) activeCalls.delete(String(callId));
+      const convId = conversationId || existing?.conversationId || '';
+      const effectiveType = callType || existing?.callType || 'audio';
+      const label = effectiveType === 'video' ? 'Video call' : 'Voice call';
+      const serverSecs = existing?.answeredAt
+        ? Math.floor((Date.now() - existing.answeredAt) / 1000)
+        : 0;
+      const finalSecs = Math.max(Number(duration) || 0, serverSecs);
+      if (convId) {
+        logCallMessage({
+          conversationId: convId,
+          senderId: userId,
+          text:
+            finalSecs > 0
+              ? `${label} ended · ${formatCallDuration(finalSecs)}`
+              : `${label} ended`,
+        });
+      }
       if (targetUserId) {
         emitToUser(String(targetUserId), 'call_ended', {
           callId,
-          conversationId,
+          conversationId: convId,
           byUserId: userId,
           reason: 'hangup',
         });
