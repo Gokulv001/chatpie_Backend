@@ -37,6 +37,7 @@ const formatMessage = (msg) => ({
         }
       : null,
   reactions: msg.reactions || [],
+  deliveredTo: msg.deliveredTo || [],
   seenBy: msg.seenBy || [],
   isEdited: Boolean(msg.isEdited),
   isDeleted: Boolean(msg.isDeleted),

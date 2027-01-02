@@ -77,6 +77,7 @@ const formatSocketMessage = (msg) => ({
         }
       : null,
   reactions: msg.reactions || [],
+  deliveredTo: msg.deliveredTo || [],
   seenBy: msg.seenBy || [],
   isEdited: Boolean(msg.isEdited),
   isDeleted: Boolean(msg.isDeleted),
@@ -168,6 +169,47 @@ const initializeSocket = (server) => {
     }
 
     socket.emit('online_users', { userIds: getOnlineUserIds() });
+
+    // WhatsApp-style auto-delivery: mark queued offline messages as delivered when data turns back ON
+    (async () => {
+      try {
+        const userConvs = await Conversation.find({ participants: userId }).select(
+          'conversationId participants'
+        );
+        const convIds = userConvs.map((c) => c.conversationId);
+        if (convIds.length === 0) return;
+
+        const undelivered = await Message.find({
+          conversationId: { $in: convIds },
+          senderId: { $ne: userId },
+          deliveredTo: { $ne: userId },
+        }).select('conversationId senderId messageId');
+
+        if (undelivered.length === 0) return;
+
+        await Message.updateMany(
+          {
+            conversationId: { $in: convIds },
+            senderId: { $ne: userId },
+            deliveredTo: { $ne: userId },
+          },
+          { $addToSet: { deliveredTo: userId } }
+        );
+
+        // Notify every affected conversation/sender so single tick flips to double tick live
+        const notified = new Set();
+        undelivered.forEach((m) => {
+          const key = `${m.conversationId}:${m.senderId}`;
+          if (notified.has(key)) return;
+          notified.add(key);
+          const payload = { conversationId: m.conversationId, userId };
+          emitToConversation(m.conversationId, 'message_delivered', payload);
+          emitToUser(m.senderId, 'message_delivered', payload);
+        });
+      } catch (err) {
+        console.error('[Socket.IO] Auto-delivery error:', err.message);
+      }
+    })();
 
     socket.on('join_conversation', ({ conversationId } = {}) => {
       if (conversationId) {
@@ -342,6 +384,9 @@ const initializeSocket = (server) => {
           return callback?.({ success: false, message: 'Conversation not found.' });
         }
 
+        const otherParticipants = (conv.participants || []).filter((id) => id !== userId);
+        const onlineRecipients = otherParticipants.filter((pid) => isUserOnline(pid));
+
         const messageId = await generateSequentialId('message', 'MSG');
         const msg = await Message.create({
           messageId,
@@ -357,7 +402,7 @@ const initializeSocket = (server) => {
                 text: String(replyTo.text || '').slice(0, 120),
               }
             : undefined,
-          deliveredTo: [userId],
+          deliveredTo: [userId, ...onlineRecipients],
           seenBy: [userId],
         });
 
@@ -365,7 +410,6 @@ const initializeSocket = (server) => {
         conv.lastMessageSenderId = userId;
         conv.lastMessageAt = new Date();
 
-        const otherParticipants = (conv.participants || []).filter((id) => id !== userId);
         otherParticipants.forEach((pid) => {
           const currentUnread = conv.unreadCounts.get(pid) || 0;
           conv.unreadCounts.set(pid, currentUnread + 1);
